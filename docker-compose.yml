@@ -1,0 +1,19 @@
+services:
+  printshop:
+    build: .
+    image: printshop:latest
+    container_name: printshop
+    ports:
+      - "8000:8000"
+    environment:
+      # 拆版归字时机二选一：
+      #   print_complete  报印成即拆版归字（默认，退样后重印需重新领字）
+      #   inspection_pass 抽检通过才拆版（退样时版必在，重印用原版）
+      RETURN_SORTS_ON: print_complete
+      PRINT_DB_PATH: /data/printshop.db
+    volumes:
+      - printshop-data:/data
+    restart: unless-stopped
+
+volumes:
+  printshop-data:
