@@ -10,6 +10,9 @@
 * 拆版归字时机二选一（app.state.return_policy）：
   - print_complete（默认）：报印成即拆版归字；
   - inspection_pass       ：等抽检通过再拆版，抽检不合格则版仍在。
+* 切换时机/沿用旧库重启时由 reconcile_forms 启动对账收敛：
+  已抽检通过却仍锁的版无条件补归字（保留原结论）；切到 print_complete 时
+  印成待检的旧版启动即拆；印中版与退样留版保留。归字幂等，失败可重试且只归一次。
 """
 from __future__ import annotations
 
@@ -248,15 +251,140 @@ def _get_run(conn: sqlite3.Connection, page_id: str, run_no: int) -> sqlite3.Row
     return row
 
 
-def _distribute_sorts(conn: sqlite3.Connection, page_id: str) -> dict[str, int]:
-    """拆版归字：按锁版记录逐字退回 held，删版。"""
-    rows = conn.execute("SELECT char,qty FROM lockup_sorts WHERE page_id=?", (page_id,)).fetchall()
+def _return_form_sorts(conn: sqlite3.Connection, page_id: str) -> dict[str, int]:
+    """事务内拆版归字：按锁版明细逐字退回 held 并删版。
+
+    幂等：版已拆（lockup_sorts 无明细）时返回 {}，不触碰 held；
+    lockups 行无论有无明细都会删除。同一版的归字即使重试多次，
+    库存也只变动一次（删版与退 held 在同一事务内）。调用方须已持有写事务。
+    """
+    rows = conn.execute(
+        "SELECT char,qty FROM lockup_sorts WHERE page_id=?", (page_id,)
+    ).fetchall()
     returned = {r["char"]: r["qty"] for r in rows}
     for r in rows:
         conn.execute("UPDATE sorts SET held=held-? WHERE char=?", (r["qty"], r["char"]))
     conn.execute("DELETE FROM lockup_sorts WHERE page_id=?", (page_id,))
     conn.execute("DELETE FROM lockups WHERE page_id=?", (page_id,))
     return returned
+
+
+def _distribute_sorts(conn: sqlite3.Connection, page_id: str) -> dict[str, int]:
+    """兼容旧调用名：拆版归字（实现见 _return_form_sorts，幂等）。"""
+    return _return_form_sorts(conn, page_id)
+
+
+# ---------- 切换归字时机 / 旧库对账恢复 ----------
+
+# 对账拆版原因码（写入流水 detail.reason）
+RC_APPROVED_LOCKED = "approved_form_still_locked"        # 抽检已通过，版却仍锁：旧流程漏归字
+RC_PRINTED_SWITCH = "print_complete_startup_dismantle"   # 切到印成归字：印成待检旧版启动先拆
+RC_KEEP_PRINTING = "printing_form_kept"                  # 印中的版（含重印沿用原版）保留
+RC_KEEP_REJECTED = "rejected_form_retained"              # 退样已留的原版继续保留
+RC_KEEP_AWAIT_INSPECT = "awaiting_inspection_form_kept"  # 抽检归字策略下，待检版留到通过再拆
+
+
+def reconcile_forms(conn: sqlite3.Connection, return_policy: str, *,
+                     trigger: str = "startup", page_id: str | None = None) -> dict[str, Any]:
+    """启动/手动对账：把“按页状态就该归字、却仍锁着”的版一次结清。
+
+    每个版一个独立 ``BEGIN IMMEDIATE`` 事务：拆版 + 库存 held 回退 + 流水
+    同事务入账；单版失败只回滚该版并记入 ``failed``，库内原状保留，可原样
+    重试。归字完全以 lockups/lockup_sorts 的实际存在为准，成功即删版，
+    所以重复调用不会重复归字（重试只归一次）。
+
+    收敛规则：
+      * 页已 ``approved`` 而版仍在 —— 任何策略下抽检通过都应已归字，
+        属切换/旧版遗留漏归，无条件补拆，runs/pages 的原抽检结论不动；
+      * 页 ``printed_out``/``inspection_in``（印成待检）且当前策略为
+        ``print_complete`` —— 启动时先拆，让等字的页先排；此后抽检结论
+        照常提交，若退样则按“拆过就按库存重领”办理；
+      * 同上状态但策略为 ``inspection_pass`` —— 留版，等抽检通过再拆；
+      * 页 ``rejected`` 且版在 —— 退样时留下的原版，继续保留，重印直接沿用；
+      * 页 ``set`` 且版在 —— 印中的版（首印或重印沿用原版），继续保留。
+    """
+    report: dict[str, Any] = {
+        "policy": return_policy,
+        "trigger": trigger,
+        "dismantled": [],
+        "kept": [],
+        "failed": [],
+    }
+    if page_id is None:
+        rows = conn.execute("SELECT page_id FROM lockups ORDER BY page_id").fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT page_id FROM lockups WHERE page_id=? ORDER BY page_id", (page_id,)
+        ).fetchall()
+
+    for row in rows:
+        pid = row["page_id"]
+        try:
+            item = _reconcile_one_form(conn, pid, return_policy, trigger)
+        except Exception as exc:  # 单版失败不拖垮整批；该版事务已回滚，原状保留
+            report["failed"].append({
+                "page_id": pid,
+                "code": getattr(exc, "code", None) or type(exc).__name__,
+                "error": str(exc),
+            })
+            continue
+        bucket = "dismantled" if item["action"] == "dismantled" else "kept"
+        report[bucket].append(item)
+
+    # 对账本身也留一条流水（autocommit 连接下裸 INSERT 即单语句提交）
+    log_event(conn, "reconcile_run", {
+        "trigger": trigger,
+        "policy": return_policy,
+        "dismantled": [x["page_id"] for x in report["dismantled"]],
+        "kept": [x["page_id"] for x in report["kept"]],
+        "failed": report["failed"],
+    })
+    report["ok"] = not report["failed"]
+    return report
+
+
+def _reconcile_one_form(conn: sqlite3.Connection, page_id: str,
+                        return_policy: str, trigger: str) -> dict[str, Any]:
+    """单版对账事务；返回该版处理结果。失败时由调用方捕获，事务回滚。"""
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute(
+            "SELECT 1 FROM lockups WHERE page_id=?", (page_id,)
+        ).fetchone():
+            return {"page_id": page_id, "action": "skipped", "reason": "already_dismantled"}
+
+        page = conn.execute(
+            "SELECT status FROM pages WHERE page_id=?", (page_id,)
+        ).fetchone()
+        status = page["status"] if page is not None else None
+
+        if status == APPROVED:
+            reason = RC_APPROVED_LOCKED
+        elif status in (PRINTED_OUT, INSPECTION_IN) and return_policy == RETURN_PRINT:
+            reason = RC_PRINTED_SWITCH
+        elif status == REJECTED:
+            return {"page_id": page_id, "action": "kept", "status": status,
+                    "reason": RC_KEEP_REJECTED}
+        elif status == SET:
+            return {"page_id": page_id, "action": "kept", "status": status,
+                    "reason": RC_KEEP_PRINTING}
+        elif status in (PRINTED_OUT, INSPECTION_IN):
+            return {"page_id": page_id, "action": "kept", "status": status,
+                    "reason": RC_KEEP_AWAIT_INSPECT}
+        else:
+            return {"page_id": page_id, "action": "kept", "status": status,
+                    "reason": f"unknown_status_{status}"}
+
+        returned = _return_form_sorts(conn, page_id)
+        log_event(conn, "reconcile_return", {
+            "reason": reason,
+            "trigger": trigger,
+            "policy": return_policy,
+            "status_before": status,
+            "distributed": returned,
+        }, page_id)
+        return {"page_id": page_id, "action": "dismantled", "status": status,
+                "reason": reason, "distributed": returned}
 
 
 def report_printed(conn: sqlite3.Connection, page_id: str, run_no: int,
@@ -276,12 +404,14 @@ def report_printed(conn: sqlite3.Connection, page_id: str, run_no: int,
         conn.execute("UPDATE pages SET status=? WHERE page_id=?", (PRINTED_OUT, page_id))
         detail: dict[str, Any] = {"run_no": run_no}
         if return_policy == RETURN_PRINT:
-            returned = _distribute_sorts(conn, page_id)
-            detail["distributed"] = returned
+            returned = _return_form_sorts(conn, page_id)
+            detail["distributed"] = returned or None
             detail["policy"] = RETURN_PRINT
+            detail["return_note"] = "print_complete_policy"
         else:
             detail["distributed"] = None
             detail["policy"] = RETURN_INSPECT
+            detail["return_note"] = "wait_for_inspection_pass"
         log_event(conn, "printed", detail, page_id, run["run_id"])
     return _run_view(conn, run["run_id"])
 
@@ -301,13 +431,24 @@ def report_inspection(conn: sqlite3.Connection, page_id: str, run_no: int,
                 (R_APPROVED, run["run_id"]),
             )
             conn.execute("UPDATE pages SET status=? WHERE page_id=?", (APPROVED, page_id))
-            detail: dict[str, Any] = {"run_no": run_no, "result": "ok"}
-            if return_policy == RETURN_INSPECT:
-                detail["distributed"] = _distribute_sorts(conn, page_id)
-                detail["policy"] = RETURN_INSPECT
+            detail: dict[str, Any] = {"run_no": run_no, "result": "ok",
+                                      "policy": return_policy}
+            # 归字以“版是否还在”为准，而不是只看当前策略字符串：
+            # inspection_pass 常规在此时拆；若该印次是旧时机下印成、中途
+            # 切换策略或旧库遗留导致版仍锁，抽检通过是终态，必须在本事务内
+            # 一并拆版归字（结论 + 库存 + 流水同提交）。版已拆则幂等空归字，
+            # 绝不会第二次归还。
+            had_lockup = conn.execute(
+                "SELECT 1 FROM lockups WHERE page_id=?", (page_id,)
+            ).fetchone() is not None
+            returned = _return_form_sorts(conn, page_id)
+            detail["distributed"] = returned or None
+            if had_lockup and return_policy == RETURN_INSPECT:
+                detail["return_note"] = "inspection_pass_policy"
+            elif had_lockup:
+                detail["return_note"] = "legacy_or_switched_form_returned_at_approval"
             else:
-                detail["distributed"] = None
-                detail["policy"] = RETURN_PRINT
+                detail["return_note"] = "form_already_dismantled"
             log_event(conn, "inspection_approved", detail, page_id, run["run_id"])
         else:
             conn.execute(

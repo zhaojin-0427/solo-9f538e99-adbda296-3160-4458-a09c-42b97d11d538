@@ -6,10 +6,13 @@ services:
     ports:
       - "8000:8000"
     environment:
-      # 拆版归字时机二选一：
-      #   print_complete  报印成即拆版归字（默认，退样后重印需重新领字）
+      # 拆版归字时机二选一（可用宿主环境变量覆盖，便于双向切换实测）：
+      #   print_complete  报印成即拆版归字（默认；切到此时，印成待检的旧版
+      #                   会在启动对账时先拆，退样后重印按库存重新领字）
       #   inspection_pass 抽检通过才拆版（退样时版必在，重印用原版）
-      RETURN_SORTS_ON: print_complete
+      # 切换后必须重启容器；启动时自动跑归字对账，旧库已通过抽检仍锁的
+      # 活字会补还，原抽检结论保留；归字失败可 POST /admin/reconcile 重试。
+      RETURN_SORTS_ON: ${RETURN_SORTS_ON:-print_complete}
       PRINT_DB_PATH: /data/printshop.db
     volumes:
       - printshop-data:/data

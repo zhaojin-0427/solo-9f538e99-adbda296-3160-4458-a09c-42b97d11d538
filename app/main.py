@@ -6,6 +6,11 @@ PRINT_DB_PATH       SQLite 文件路径，默认 /data/printshop.db（持久卷�
 RETURN_SORTS_ON     拆版归字时机：
                     print_complete（默认）报印成即拆版归字；
                     inspection_pass     等抽检通过再拆版归字。
+
+启动时（lifespan）自动执行 service.reconcile_forms 对账：切换时机或沿用
+旧库重启后，把“已抽检通过仍锁着”的活字补还（保留原结论），并按新策略
+收敛印成待检的旧版；印中版与退样留版保留。归字失败可用
+POST /admin/reconcile 重试（每版独立事务、幂等只归一次）。
 """
 from __future__ import annotations
 
@@ -27,6 +32,12 @@ if RETURN_POLICY not in (service.RETURN_PRINT, service.RETURN_INSPECT):
     RETURN_POLICY = service.RETURN_PRINT
 
 
+def current_return_policy() -> str:
+    """每次启动/请求读取环境变量并归一化，非法值回退默认 print_complete。"""
+    policy = os.environ.get("RETURN_SORTS_ON", RETURN_POLICY)
+    return policy if policy in (service.RETURN_PRINT, service.RETURN_INSPECT) else service.RETURN_PRINT
+
+
 def get_db(request: Request):
     """每请求一个连接，响应结束即关；写事务由 service 层 BEGIN IMMEDIATE。"""
     conn = connect(request.app.state.db_path)
@@ -39,10 +50,43 @@ def get_db(request: Request):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.db_path = os.environ.get("PRINT_DB_PATH", DB_PATH)
-    app.state.return_policy = os.environ.get("RETURN_SORTS_ON", RETURN_POLICY)
+    app.state.return_policy = current_return_policy()
     conn = connect(app.state.db_path)
-    init_db(conn)  # 建表 IF NOT EXISTS：重启后库内锁版、印次原样接着办
-    conn.close()
+    try:
+        init_db(conn)  # 建表 IF NOT EXISTS：重启后库内锁版、印次原样接着办
+        # 切换归字时机 / 沿用旧库重启后的启动对账：
+        # 补还“已抽检通过仍锁着”的活字、按新策略收敛印成待检旧版；
+        # 每版独立事务，失败只回滚该版并在报告中留痕，不影响启动与其他版。
+        try:
+            report = service.reconcile_forms(
+                conn, app.state.return_policy, trigger="startup"
+            )
+            app.state.startup_reconcile = report
+            print(
+                f"[printshop] startup reconcile policy={app.state.return_policy} "
+                f"dismantled={len(report['dismantled'])} kept={len(report['kept'])} "
+                f"failed={len(report['failed'])}",
+                flush=True,
+            )
+            for item in report["dismantled"]:
+                print(
+                    f"[printshop] 启动拆版归字 page={item['page_id']} "
+                    f"reason={item['reason']} distributed={item['distributed']}",
+                    flush=True,
+                )
+            for item in report["failed"]:
+                print(
+                    f"[printshop] 启动对账失败 page={item['page_id']} "
+                    f"code={item['code']} error={item['error']}；原状保留，"
+                    f"可 POST /admin/reconcile 重试（归字幂等，只归一次）",
+                    flush=True,
+                )
+        except Exception:  # 对账本身的意外错误不应阻止服务启动
+            import traceback
+            traceback.print_exc()
+            app.state.startup_reconcile = None
+    finally:
+        conn.close()
     yield
 
 
@@ -53,7 +97,10 @@ def create_app() -> FastAPI:
         description=(
             "模拟活字版房排印：锁版一次领齐活字、重字按出现次数领，"
             "并发不超领；印成抽检、退样重印（有版用原版、拆过重领、缺字则等）。\n\n"
-            f"当前拆版归字时机：**{RETURN_POLICY}**（环境变量 RETURN_SORTS_ON 可切换）。"
+            f"当前拆版归字时机：**{RETURN_POLICY}**（环境变量 RETURN_SORTS_ON 可切换）。\n\n"
+            "切换时机并沿用旧库重启时，启动自动对账：已抽检通过仍锁的版补归字并保留结论；"
+            "切到 print_complete 后印成待检的旧版启动先拆；印中版、退样留版保留。"
+            "归字失败可 `POST /admin/reconcile` 重试，每版独立事务、幂等只归一次。"
         ),
         lifespan=lifespan,
     )
@@ -128,6 +175,25 @@ def create_app() -> FastAPI:
         """演示清场：清空全部业务数据（SQLite 文件保留）。"""
         service.reset_all(conn)
         return {"status": "reset"}
+
+    @app.post("/admin/reconcile", tags=["管理"])
+    def reconcile(page_id: str | None = None, conn=Depends(get_db)) -> dict[str, Any]:
+        """归字对账 / 失败重试：按版的实际状态结清应归未归的活字。
+
+        - 已抽检通过仍锁版：补拆归字，原抽检结论不变；
+        - print_complete 下印成待检的旧版：启动时机已先拆，此处同样收敛；
+        - 印中版、退样保留的原版：只记录 kept，绝不拆。
+        每版独立事务，失败项在 ``failed`` 中返回且原状保留；重复调用幂等，
+        已拆版不会第二次归字。可选 ``?page_id=p1`` 只对账单页。
+        """
+        return service.reconcile_forms(
+            conn, app.state.return_policy, trigger="admin", page_id=page_id
+        )
+
+    @app.get("/admin/startup-reconcile", tags=["管理"])
+    def startup_reconcile(request: Request) -> dict[str, Any]:
+        """查看本次进程启动时的对账报告（无则返回 null 报告）。"""
+        return {"report": getattr(request.app.state, "startup_reconcile", None)}
 
     return app
 
